@@ -22,7 +22,18 @@ use std::process::{Command, Output};
 
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const NEW_VERSION: &str = "99.0.0";
-const NEW_BINARY: &[u8] = b"#!/bin/sh\necho klaay 99.0.0\n";
+
+/// The binary of the new release. It must start, because upgrade runs it first.
+fn new_binary() -> Vec<u8> {
+    if cfg!(windows) {
+        // Windows starts no script. It does start a program with extra bytes at its end.
+        let mut bytes = std::fs::read(env!("CARGO_BIN_EXE_klaay")).unwrap();
+        bytes.extend_from_slice(b"new release");
+        bytes
+    } else {
+        b"#!/bin/sh\necho klaay 99.0.0\n".to_vec()
+    }
+}
 
 /// The asset this platform's release carries, as `release.yml` names it.
 fn asset_name(version: &str) -> String {
@@ -39,14 +50,14 @@ fn asset_name(version: &str) -> String {
 }
 
 /// The archive `release.yml` builds: the bare binary, nothing else.
-fn archive_bytes() -> Vec<u8> {
+fn archive_bytes(binary: &[u8]) -> Vec<u8> {
     if cfg!(target_os = "linux") {
         let mut tar = tar::Builder::new(Vec::new());
         let mut header = tar::Header::new_gnu();
-        header.set_size(NEW_BINARY.len() as u64);
+        header.set_size(binary.len() as u64);
         header.set_mode(0o755);
         header.set_cksum();
-        tar.append_data(&mut header, "klaay", NEW_BINARY).unwrap();
+        tar.append_data(&mut header, "klaay", binary).unwrap();
         let tar_bytes = tar.into_inner().unwrap();
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         gz.write_all(&tar_bytes).unwrap();
@@ -56,14 +67,19 @@ fn archive_bytes() -> Vec<u8> {
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         zip.start_file(name, zip::write::SimpleFileOptions::default())
             .unwrap();
-        zip.write_all(NEW_BINARY).unwrap();
+        zip.write_all(binary).unwrap();
         zip.finish().unwrap().into_inner()
     }
 }
 
 /// Answers `/releases/latest` with a release that names `tag`, and
-/// `/download/<asset>` with the archive. Returns the releases URL.
+/// `/download/<asset>` with an archive of a binary that runs. Returns the
+/// releases URL.
 fn serve_release(tag: &str) -> String {
+    serve_release_of(tag, &new_binary())
+}
+
+fn serve_release_of(tag: &str, binary: &[u8]) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let version = tag.trim_start_matches('v');
@@ -73,7 +89,7 @@ fn serve_release(tag: &str) -> String {
             {{"name":"{name}","browser_download_url":"{base}/download/{name}"}}]}}"#,
         name = asset_name(version)
     );
-    let archive = archive_bytes();
+    let archive = archive_bytes(binary);
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             answer(stream, &release, &archive);
@@ -184,7 +200,7 @@ fn a_newer_release_replaces_the_binary_and_names_both_versions() {
     assert!(out.contains(CURRENT), "old version missing: {out}");
     assert!(out.contains(NEW_VERSION), "new version missing: {out}");
     assert_ne!(installed.bytes(), before);
-    assert_eq!(installed.bytes(), NEW_BINARY);
+    assert_eq!(installed.bytes(), new_binary());
     // Windows keeps the old binary aside until the process ends.
     #[cfg(unix)]
     assert_eq!(
@@ -230,7 +246,7 @@ fn a_binary_started_through_a_relative_symlink_is_replaced_in_place() {
         .expect("run klaay upgrade through the symlink");
 
     assert!(output.status.success(), "stderr: {}", stderr(&output));
-    assert_eq!(installed.bytes(), NEW_BINARY);
+    assert_eq!(installed.bytes(), new_binary());
     assert_eq!(
         std::fs::read_link(&link).unwrap(),
         Path::new("../klaay"),
@@ -300,6 +316,32 @@ fn a_directory_without_write_access_says_so_and_names_the_fix() {
     assert!(err.contains(&installed.dir.display().to_string()), "{err}");
     assert!(err.contains("sudo"), "{err}");
     assert_eq!(installed.bytes(), before);
+}
+
+#[test]
+fn a_download_that_does_not_run_leaves_the_binary_in_place() {
+    // A damaged file never starts. A broken build starts and fails.
+    for broken in [&b"\x7fELF damaged"[..], b"#!/bin/sh\nexit 1\n"] {
+        let installed = InstalledCopy::new("broken");
+        let before = installed.bytes();
+        let url = serve_release_of(&format!("v{NEW_VERSION}"), broken);
+
+        let output = installed.upgrade(&url);
+
+        assert!(!output.status.success(), "stdout: {}", stdout(&output));
+        assert!(
+            stderr(&output).contains("does not run on this machine"),
+            "{}",
+            stderr(&output)
+        );
+        assert_eq!(installed.bytes(), before, "the working binary changed");
+        assert_eq!(
+            installed.leftovers().len(),
+            1,
+            "{:?}",
+            installed.leftovers()
+        );
+    }
 }
 
 #[test]

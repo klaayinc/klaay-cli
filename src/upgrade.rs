@@ -8,6 +8,7 @@ use serde::Deserialize;
 use std::fs::{self, File};
 use std::io::{self, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 /// GitHub's "latest release" answer excludes pre-releases, so the nightlies
@@ -215,12 +216,32 @@ pub(crate) fn run(config: &Config) -> Result<(), String> {
     file.write_all(&binary)
         .and_then(|()| file.sync_all())
         .map_err(|e| write_error(&e, dir, &exe))?;
-    // Windows cannot copy a file that is still open.
+    // A file that is still open cannot start, and Windows cannot copy it.
     drop(file);
+    check_runs(&staged.0, &latest)?;
     swap(&staged.0, &exe).map_err(|e| write_error(&e, dir, &exe))?;
 
     println!("Upgraded klaay from {current} to {latest}.");
     Ok(())
+}
+
+/// Starts the new binary before the swap, so a damaged file or a build for
+/// another processor cannot replace a klaay that works.
+fn check_runs(staged: &Path, version: &Version) -> Result<(), String> {
+    let failure = match Command::new(staged)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+    {
+        Ok(status) if status.success() => return Ok(()),
+        Ok(status) => status.to_string(),
+        Err(error) => error.to_string(),
+    };
+    Err(format!(
+        "Error: the klaay {version} download does not run on this machine ({failure}). Nothing changed."
+    ))
 }
 
 /// Puts the staged file in place of the running binary. The running process
@@ -229,7 +250,6 @@ pub(crate) fn run(config: &Config) -> Result<(), String> {
 fn swap(staged: &Path, exe: &Path) -> io::Result<()> {
     // Same folder, so the rename is atomic: a reader sees the old binary or
     // the new one, never half of one.
-    fs::set_permissions(staged, fs::metadata(exe)?.permissions())?;
     fs::rename(staged, exe)
 }
 
@@ -251,13 +271,21 @@ impl Drop for Staged {
 }
 
 fn stage(dir: &Path, exe: &Path) -> Result<(Staged, File), String> {
-    let path = dir.join(format!(".klaay-upgrade-{}.tmp", std::process::id()));
+    // Windows starts the file to check it, so it gets the program extension there.
+    let extension = if cfg!(windows) { "exe" } else { "tmp" };
+    let path = dir.join(format!(".klaay-upgrade-{}.{extension}", std::process::id()));
     let file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&path)
         .map_err(|e| write_error(&e, dir, exe))?;
-    Ok((Staged(path), file))
+    let staged = Staged(path);
+    // The new binary takes the permissions of the old one, so it can start.
+    #[cfg(unix)]
+    fs::metadata(exe)
+        .and_then(|old| file.set_permissions(old.permissions()))
+        .map_err(|e| write_error(&e, dir, exe))?;
+    Ok((staged, file))
 }
 
 /// The message for a failed write next to the binary. The common cause is a
