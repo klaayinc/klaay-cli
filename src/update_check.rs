@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The update banner. Every command reads the last answer to "what is the
-//! newest release?" from a small file and prints a banner on stderr when this
-//! binary is older. The network call never runs in the command's own process:
-//! when the answer is a day old, the command starts `klaay
+//! newest release?" from a small file and prints a banner when this binary is
+//! older and stderr is a terminal. The network call never runs in the command's
+//! own process: when the answer is a day old, the command starts `klaay
 //! refresh-latest-release` and goes on. That child process outlives a command
 //! that exits early, and a slow or dead network costs the command nothing.
 
@@ -11,7 +11,7 @@ use crate::config::{self, Config};
 use crate::upgrade::{self, Version};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io;
+use std::io::{self, IsTerminal};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -59,8 +59,9 @@ fn is_stale(cache: Option<&Cache>, now: u64) -> bool {
     cache.is_none_or(|c| c.checked_at > now || now - c.checked_at >= REFRESH_AFTER_SECS)
 }
 
-/// Prints the banner when the last answer is newer than this binary, and
-/// starts a refresh when that answer is a day old. Never fails and never waits.
+/// Prints the banner on a terminal when the last answer is newer than this
+/// binary, and starts a refresh when that answer is a day old. Never fails and
+/// never waits.
 pub(crate) fn announce_and_refresh() {
     if std::env::var_os(OPT_OUT_ENV).is_some_and(|value| !value.is_empty()) {
         return;
@@ -73,9 +74,13 @@ pub(crate) fn announce_and_refresh() {
         .as_ref()
         .and_then(|c| c.latest.as_deref())
         .and_then(Version::parse);
-    if let (Some(current), Some(latest)) = (Version::parse(&crate::current_version()), latest) {
-        if let Some(text) = banner(&current, &latest) {
-            eprintln!("{text}");
+    // A script can join stderr into stdout (`2>&1 | jq`), and PowerShell can
+    // stop on a stderr line, so only a terminal gets the banner.
+    if std::io::stderr().is_terminal() {
+        if let (Some(current), Some(latest)) = (Version::parse(&crate::current_version()), latest) {
+            if let Some(text) = banner(&current, &latest) {
+                eprintln!("{text}");
+            }
         }
     }
 

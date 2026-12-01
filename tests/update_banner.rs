@@ -3,16 +3,19 @@
 //! Runs the built binary against a local stand-in for the GitHub release API.
 //! Every command here is `login --email`, a removed flag that exits with code 2
 //! before any network call. That makes it the case the banner must survive:
-//! a command that ends early, with nothing on stdout.
+//! a command that ends early, with nothing on stdout. The banner needs a
+//! terminal, so a command runs with a pseudo-terminal as its stderr.
 
 // Windows reads its config folder from the Known Folder API, which a test
 // cannot point at a temp directory, so these tests would use the real one.
 #![cfg(not(windows))]
 
+use std::fs::File;
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -56,7 +59,12 @@ impl Home {
         .unwrap();
     }
 
+    /// Runs the command as a person at a terminal does.
     fn run(&self, releases_url: &str, extra_env: &[(&str, &str)]) -> Output {
+        output_on_a_terminal(self.command(releases_url, extra_env))
+    }
+
+    fn command(&self, releases_url: &str, extra_env: &[(&str, &str)]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_klaay"));
         command
             .args(["login", "--email", "someone@example.com"])
@@ -69,7 +77,7 @@ impl Home {
         for (key, value) in extra_env {
             command.env(key, value);
         }
-        command.output().expect("run klaay")
+        command
     }
 
     fn wait_for_cached_version(&self, expected: &str) {
@@ -97,6 +105,53 @@ fn now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs()
+}
+
+/// The two ends of a new pseudo-terminal: the end the test reads, and the end a
+/// command writes to.
+fn open_terminal() -> (File, OwnedFd) {
+    let (mut reader, mut terminal) = (0, 0);
+    // SAFETY: `openpty` writes one descriptor into each integer. The null
+    // pointers ask for no device name and for the default settings.
+    let result = unsafe {
+        libc::openpty(
+            &mut reader,
+            &mut terminal,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(result, 0, "openpty: {}", std::io::Error::last_os_error());
+    for descriptor in [reader, terminal] {
+        // SAFETY: the descriptor is open. No other command may inherit it.
+        unsafe { libc::fcntl(descriptor, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+    // SAFETY: both descriptors are open and nothing else owns them.
+    unsafe { (File::from_raw_fd(reader), OwnedFd::from_raw_fd(terminal)) }
+}
+
+/// Runs the command with a terminal as its stderr, and returns what the
+/// terminal received as the stderr of the output.
+fn output_on_a_terminal(mut command: Command) -> Output {
+    let (mut reader, terminal) = open_terminal();
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(terminal);
+    let child = command.spawn().expect("run klaay");
+    // The command holds this process's copy of the terminal. The read below ends
+    // only when every copy is closed.
+    drop(command);
+    let received = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        // Linux ends the read with an error, and the bytes read so far stay.
+        let _ = reader.read_to_end(&mut bytes);
+        bytes
+    });
+    let mut output = child.wait_with_output().expect("wait for klaay");
+    output.stderr = received.join().expect("read the terminal");
+    output
 }
 
 /// Serves `/releases/latest` with the tag, and counts the connections.
@@ -158,6 +213,22 @@ fn a_newer_release_shows_the_banner_on_stderr_and_leaves_stdout_alone() {
         0,
         "a fresh cache needs no call"
     );
+}
+
+#[test]
+fn a_script_that_captures_stderr_gets_no_banner() {
+    let home = Home::new("captured");
+    home.seed_cache("99.0.0", 60);
+    let (url, _) = serve_release("v99.0.0", false);
+
+    let output = home.command(&url, &[]).output().expect("run klaay");
+
+    assert_no_banner(&output);
+    assert!(
+        stderr(&output).contains("--email"),
+        "the command's own error is kept"
+    );
+    assert_eq!(output.status.code(), Some(2), "the command's own exit code");
 }
 
 #[test]
