@@ -15,6 +15,7 @@
     all(target_os = "windows", target_arch = "x86_64")
 ))]
 
+use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -80,16 +81,41 @@ fn serve_release(tag: &str) -> String {
 }
 
 fn serve_release_of(tag: &str, binary: &[u8]) -> String {
+    let archive = archive_bytes(binary);
+    let digest = digest_of(&archive);
+    serve_archive(tag, archive, Some(&digest))
+}
+
+/// The checksum in the form GitHub states it for a release asset.
+fn digest_of(bytes: &[u8]) -> String {
+    let hex: String = Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("sha256:{hex}")
+}
+
+/// Serves `archive` as this platform's asset, with the `digest` the release
+/// states for it.
+fn serve_archive(tag: &str, archive: Vec<u8>, digest: Option<&str>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let version = tag.trim_start_matches('v');
+    let digest = digest
+        .map(|digest| format!(r#""digest":"{digest}","#))
+        .unwrap_or_default();
+    // The first asset belongs to another platform, so upgrade must skip it.
+    let other = if cfg!(windows) {
+        "Linux_x86_64.tar.gz"
+    } else {
+        "Windows_x86_64.zip"
+    };
     let release = format!(
         r#"{{"tag_name":"{tag}","prerelease":false,"assets":[
-            {{"name":"klaay_{version}_Windows_x86_64.zip","browser_download_url":"{base}/download/wrong"}},
-            {{"name":"{name}","browser_download_url":"{base}/download/{name}"}}]}}"#,
+            {{"name":"klaay_{version}_{other}","browser_download_url":"{base}/download/wrong"}},
+            {{"name":"{name}",{digest}"browser_download_url":"{base}/download/{name}"}}]}}"#,
         name = asset_name(version)
     );
-    let archive = archive_bytes(binary);
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             answer(stream, &release, &archive);
@@ -342,6 +368,63 @@ fn a_download_that_does_not_run_leaves_the_binary_in_place() {
             installed.leftovers()
         );
     }
+}
+
+#[test]
+fn a_download_with_a_wrong_checksum_leaves_the_binary_in_place() {
+    let released = digest_of(&archive_bytes(&new_binary()));
+    // A changed archive whose binary still starts, and bytes that are no
+    // archive: the second shows that the check comes before the unpack.
+    let mut changed = new_binary();
+    changed.extend_from_slice(b"\n# changed\n");
+    for (label, archive) in [
+        ("changed", archive_bytes(&changed)),
+        ("garbage", b"not an archive".to_vec()),
+    ] {
+        let installed = InstalledCopy::new(label);
+        let before = installed.bytes();
+        let url = serve_archive(&format!("v{NEW_VERSION}"), archive, Some(&released));
+
+        let output = installed.upgrade(&url);
+
+        assert!(!output.status.success(), "stdout: {}", stdout(&output));
+        assert!(
+            stderr(&output).contains("does not match its checksum"),
+            "{}",
+            stderr(&output)
+        );
+        assert_eq!(installed.bytes(), before, "the working binary changed");
+        assert_eq!(
+            installed.leftovers().len(),
+            1,
+            "{:?}",
+            installed.leftovers()
+        );
+    }
+}
+
+#[test]
+fn a_release_without_a_checksum_leaves_the_binary_in_place() {
+    let installed = InstalledCopy::new("nochecksum");
+    let before = installed.bytes();
+    let archive = archive_bytes(&new_binary());
+    let url = serve_archive(&format!("v{NEW_VERSION}"), archive, None);
+
+    let output = installed.upgrade(&url);
+
+    assert!(!output.status.success(), "stdout: {}", stdout(&output));
+    assert!(
+        stderr(&output).contains("states no SHA-256 checksum"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(installed.bytes(), before, "the working binary changed");
+    assert_eq!(
+        installed.leftovers().len(),
+        1,
+        "{:?}",
+        installed.leftovers()
+    );
 }
 
 #[test]

@@ -5,6 +5,7 @@
 
 use crate::config::{self, Config};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{self, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
@@ -84,6 +85,8 @@ pub(crate) struct Release {
 struct Asset {
     name: String,
     browser_download_url: String,
+    /// `sha256:<hex>`. GitHub computes it for each file uploaded to a release.
+    digest: Option<String>,
 }
 
 impl Release {
@@ -214,6 +217,8 @@ pub(crate) fn run(config: &Config) -> Result<(), String> {
     // now instead of after several megabytes.
     let (staged, mut file) = stage(dir, &exe)?;
     let archive = download(&agent, &asset.browser_download_url)?;
+    // Before the unpack, so unchecked bytes never reach the zip or tar reader.
+    verify_checksum(&archive, asset)?;
     let binary = extract_binary(&archive, &build)?;
     // Flushed to disk before the swap, so a crash after the rename cannot
     // leave an empty file in place of the binary.
@@ -330,6 +335,29 @@ fn download(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
                 .read_to_vec()
         })
         .map_err(|e| format!("Error: cannot download {url}: {e}"))
+}
+
+/// Compares the download with the SHA-256 the release states for it. A
+/// release that states none gets no install.
+fn verify_checksum(download: &[u8], asset: &Asset) -> Result<(), String> {
+    let name = &asset.name;
+    let expected = asset
+        .digest
+        .as_deref()
+        .and_then(|digest| digest.strip_prefix("sha256:"))
+        .ok_or_else(|| {
+            format!("Error: the release states no SHA-256 checksum for {name}, so klaay does not install it. Nothing changed.")
+        })?;
+    let actual: String = Sha256::digest(download)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    if actual.eq_ignore_ascii_case(expected) {
+        return Ok(());
+    }
+    Err(format!(
+        "Error: the download of {name} does not match its checksum. Nothing changed.\nExpected sha256:{expected}, got sha256:{actual}."
+    ))
 }
 
 /// Pulls the binary out of the release archive: the one file whose name is
@@ -554,6 +582,45 @@ mod tests {
         assert!(extract_binary(b"not a zip", &zip_build).is_err());
         let tar_build = build_for("linux", "x86_64").unwrap();
         assert!(extract_binary(b"not a tar", &tar_build).is_err());
+    }
+
+    /// The SHA-256 of the bytes `abc`, from the examples in FIPS 180-2.
+    const ABC_SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    fn asset(digest: Option<String>) -> Asset {
+        Asset {
+            name: "klaay.zip".to_string(),
+            browser_download_url: String::new(),
+            digest,
+        }
+    }
+
+    #[test]
+    fn accepts_the_checksum_of_the_download_in_either_case() {
+        for hex in [ABC_SHA256.to_string(), ABC_SHA256.to_uppercase()] {
+            let asset = asset(Some(format!("sha256:{hex}")));
+            assert_eq!(verify_checksum(b"abc", &asset), Ok(()));
+        }
+    }
+
+    #[test]
+    fn rejects_another_checksum_and_names_both() {
+        let asset = asset(Some(format!("sha256:{ABC_SHA256}")));
+        let error = verify_checksum(b"abd", &asset).unwrap_err();
+        assert!(error.contains("does not match its checksum"), "{error}");
+        assert!(
+            error.contains(&format!("Expected sha256:{ABC_SHA256}")),
+            "{error}"
+        );
+        assert!(error.contains("got sha256:"), "{error}");
+    }
+
+    #[test]
+    fn a_missing_checksum_or_another_algorithm_is_an_error() {
+        for digest in [None, Some(format!("sha512:{ABC_SHA256}"))] {
+            let error = verify_checksum(b"abc", &asset(digest)).unwrap_err();
+            assert!(error.contains("states no SHA-256 checksum"), "{error}");
+        }
     }
 
     #[test]
