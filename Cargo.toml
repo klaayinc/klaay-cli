@@ -187,6 +187,10 @@ serial_test = "4.0"
 # non-panicking path.
 temp-env = "0.3"
 
+# The banner tests open a pseudo-terminal (tests/update_banner.rs).
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
+
 [profile.release]
 # "thin" rather than fat LTO - still gets most of the size/speed win over no
 # LTO at all, but cuts link time roughly in half versus fat LTO (which links
