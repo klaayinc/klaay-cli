@@ -25,7 +25,8 @@ exclusive; a record has one or the other, never both.
   `selected_controls`. This is a separate `create` call after the evidence
   itself exists.
 - **`evidence_checks`** — what actually consumes the evidence to decide if a
-  control is satisfied.
+  control is satisfied. List the evidence one check read with
+  `klaay list collected_evidences --filter for_evidence_check=<id> --page-size 25`.
 - `meta.possible_file_formats` on the response lists the accepted content
   types for this account (attachment limits are per-attachment, not
   universal — a different resource's attachment may allow a different set).

@@ -42,3 +42,16 @@ pub(crate) fn lookup(resource: &str) -> Option<&'static str> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::lookup;
+
+    #[test]
+    fn evidence_checks_reads_the_rows_of_a_check_through_the_paged_filter() {
+        let skill = lookup("evidence_checks").unwrap();
+
+        assert!(skill.contains("klaay list collected_evidences --filter for_evidence_check=<id>"));
+        assert!(!skill.contains("collected_evidences_direct"));
+    }
+}
