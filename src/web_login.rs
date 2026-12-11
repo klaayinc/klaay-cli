@@ -4,6 +4,7 @@ use crate::client::ApiClient;
 use crate::config::Config;
 use base64::Engine;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::time::{Duration, Instant};
@@ -109,10 +110,7 @@ pub(crate) fn login_via_browser(config: &Config, no_browser: bool) {
         }
     };
 
-    let body = zeroize::Zeroizing::new(format!(
-        r#"{{"data":{{"type":"cli_auth_requests","attributes":{{"code":"{}","code_verifier":"{}"}}}}}}"#,
-        *code, *verifier
-    ));
+    let body = claim_body(&[("code", &code), ("code_verifier", &verifier)]);
     let response = client.raw_post(
         &format!("{}/cli_auth_requests/claim", config.api_url()),
         &[("Content-Type", "application/json")],
@@ -154,10 +152,7 @@ fn login_via_device(config: &Config) {
     println!("Then type this code: {user_code}");
     println!("Waiting for you to finish signing in... (press Ctrl+C to cancel)");
 
-    let body = zeroize::Zeroizing::new(format!(
-        r#"{{"data":{{"type":"cli_auth_requests","attributes":{{"device_code":"{}"}}}}}}"#,
-        *device_code
-    ));
+    let body = claim_body(&[("device_code", &device_code)]);
     auth::login_with_token(config, poll_for_token(config, &client, body.as_bytes()));
 }
 
@@ -185,6 +180,29 @@ fn register(config: &Config, client: &ApiClient, body: &str) -> crate::client::A
         eprintln!("Warning: {warning}");
     }
     response
+}
+
+/// Serialized from borrowed values, not through `serde_json::Value`, which
+/// would keep copies of these secrets that nothing zeroizes.
+fn claim_body(attributes: &[(&str, &str)]) -> zeroize::Zeroizing<String> {
+    #[derive(serde::Serialize)]
+    struct Document<'a> {
+        data: Data<'a>,
+    }
+    #[derive(serde::Serialize)]
+    struct Data<'a> {
+        r#type: &'a str,
+        attributes: BTreeMap<&'a str, &'a str>,
+    }
+    let document = Document {
+        data: Data {
+            r#type: "cli_auth_requests",
+            attributes: attributes.iter().copied().collect(),
+        },
+    };
+    zeroize::Zeroizing::new(
+        serde_json::to_string(&document).expect("a document of strings always serializes"),
+    )
 }
 
 /// What one claim response tells the poll loop to do next.
@@ -454,6 +472,23 @@ mod tests {
             code_from_request_line("GET /?state=x&code=abc123&other=y HTTP/1.1\r\n")
                 .map(|c| c.to_string()),
             Some("abc123".to_string())
+        );
+    }
+
+    // Any local program can send the loopback reply, so the code is untrusted.
+    #[test]
+    fn a_crafted_code_cannot_replace_the_verifier() {
+        let code = code_from_request_line(
+            r#"GET /?code=x","code_verifier":"theirs"},"meta":{"c":" HTTP/1.1"#,
+        )
+        .expect("a code");
+        let body = claim_body(&[("code", &code), ("code_verifier", "ours")]);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).expect("valid JSON"),
+            serde_json::json!({"data": {
+                "type": "cli_auth_requests",
+                "attributes": {"code": code.as_str(), "code_verifier": "ours"}
+            }})
         );
     }
 
