@@ -85,7 +85,7 @@ md-5 = "0.11"
 # the dependency graph pulls in a different `dirs` major, so the binary
 # compiles one copy only.
 dirs = "7"
-rpassword = "7"
+rpassword = "8"
 # Already present transitively (via other deps); declared directly so
 # credentials (password, id_token, the stored bearer token) can be zeroized
 # out of memory once no longer needed. The "serde" feature is needed for
