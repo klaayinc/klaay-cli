@@ -114,5 +114,8 @@ if [ -z "$RUN_ID" ]; then
   exit 1
 fi
 
-gh run watch "$RUN_ID" --repo "$REPO" --exit-status
+if ! gh run watch "$RUN_ID" --repo "$REPO" --exit-status; then
+  echo "error: the release run failed. If only the report job failed, $TAG is published - run: gh run rerun $RUN_ID --failed --repo $REPO" >&2
+  exit 1
+fi
 echo "Released: https://github.com/$REPO/releases/tag/$TAG"

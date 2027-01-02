@@ -22,7 +22,8 @@ on:
     - cron: "15 2 * * *"
   pull_request:
 
-# Read by default; only `publish` (the single release writer) gets write.
+# Read by default. `publish` (the single release writer) and `report` (the
+# deployment record) get their own write.
 permissions:
   contents: read
 
