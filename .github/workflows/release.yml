@@ -334,3 +334,39 @@ jobs:
           fi
           gh release upload "$RELEASE_TAG" assets/* --repo "$GITHUB_REPOSITORY" --clobber
           gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+
+  # Jira moves the tickets of a stable release to Live from this report.
+  report:
+    if: github.ref == 'refs/heads/main' && needs.prepare.outputs.prerelease == 'false'
+    needs: [prepare, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      deployments: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: kiln
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: "4227247"
+          private-key: ${{ secrets.KLAAY_CLAUDE_BOT_PRIVATE_KEY }}
+          owner: klaayinc
+          repositories: kiln
+          permission-contents: read
+      - uses: actions/checkout@v7
+        with:
+          repository: klaayinc/kiln
+          token: ${{ steps.kiln.outputs.token }}
+          path: .kiln
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Report the release to Jira
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+        run: bash .kiln/.github/scripts/deploy/report-release.sh klaay-cli-production "$GITHUB_SHA"
